@@ -6,9 +6,22 @@ interface
 
 uses
   Classes, SysUtils, Forms, Controls, Graphics, Dialogs, ExtCtrls, StdCtrls,
-  IniFiles, ComCtrls, Buttons, Process, FileUtil, Windows;
+  ComCtrls, Buttons, fpjson, jsonparser;
 
 type
+  TRowKind = (rkHeader, rkText, rkBool, rkRemove);
+
+  TRow = record
+    Kind: TRowKind;
+    Key: string;         // settings key (text/bool) or catalog id (remove)
+    Group: Integer;
+    SearchText: string;  // lower-cased caption + key
+    GroupText: string;   // lower-cased title of the group header
+    Lab: TLabel;         // header and text rows
+    Ed: TEdit;           // text rows
+    Cb: TCheckBox;       // bool and remove rows
+  end;
+
   { TForm1 }
   TForm1 = class(TForm)
     BtnSave: TButton;
@@ -22,16 +35,20 @@ type
     procedure FormCloseQuery(Sender: TObject; var CanClose: boolean);
     procedure BtnClearSearchClick(Sender: TObject);
   private
-    LastTopPosition: Integer;
-    procedure CreateDynamicField(const AName, AValue: string; IsHeader: Boolean = False);
-    function SafeName(const AKey: string): string;
-    function UnsafeName(const AName: string): string;
+    FRows: array of TRow;
+    FGroup: Integer;
+    FGroupText: string;
+    FSaved: Boolean;
     function GetConfigPath: string;
-    procedure CloseFormTimer(Sender: TObject);
-    function IsVolumeDirty(const ADrive: string): Boolean;
-  public
-    procedure SyncUIWithIni(const FileName: string);
-    procedure SelfClosingMsg(const ATitle, AMsg: string; ADuration: Integer);
+    function NewRow(AKind: TRowKind): Integer;
+    procedure AddHeader(const ATitle: string);
+    procedure AddText(const AKey, ACaption, AValue, AHint: string);
+    procedure AddBool(AKind: TRowKind; const AKey, ACaption, AHint: string;
+      AChecked: Boolean);
+    procedure LoadTemplate(const FileName: string);
+    procedure LoadCatalog(const FileName: string);
+    function HasTextKey(const AKey: string): Boolean;
+    procedure Relayout;
   end;
 
 var
@@ -41,22 +58,70 @@ implementation
 
 {$R *.lfm}
 
-{ TForm1 }
+const
+  OUTPUT_NAME = 'user_choices.json';
 
-function TForm1.SafeName(const AKey: string): string;
-begin
-  Result := StringReplace(AKey, ' ', '_', [rfReplaceAll]);
-  Result := StringReplace(Result, '.', '_', [rfReplaceAll]);
-end;
+{ ---------- helpers ---------- }
 
-function TForm1.UnsafeName(const AName: string): string;
+function ReadAllText(const FileName: string): string;
 var
-  BaseName: string;
+  FS: TFileStream;
 begin
-  // dyn_ed_ or dyn_cb_ are 7 chars
-  BaseName := Copy(AName, 8, Length(AName));
-  Result := StringReplace(BaseName, '_', ' ', [rfReplaceAll]);
+  FS := TFileStream.Create(FileName, fmOpenRead or fmShareDenyNone);
+  try
+    SetLength(Result, Integer(FS.Size));
+    if FS.Size > 0 then
+      FS.ReadBuffer(Result[1], Integer(FS.Size));
+  finally
+    FS.Free;
+  end;
+  // strip UTF-8 BOM (Notepad may add one when you edit the template)
+  if (Length(Result) >= 3) and (Result[1] = #$EF) and (Result[2] = #$BB) and
+     (Result[3] = #$BF) then
+    Delete(Result, 1, 3);
 end;
+
+// Raw bytes, no BOM: the string already holds UTF-8.
+procedure WriteAllText(const FileName, S: string);
+var
+  FS: TFileStream;
+begin
+  FS := TFileStream.Create(FileName, fmCreate);
+  try
+    if Length(S) > 0 then
+      FS.WriteBuffer(S[1], Length(S));
+  finally
+    FS.Free;
+  end;
+end;
+
+function JStr(O: TJSONObject; const AName, ADefault: string): string;
+var
+  D: TJSONData;
+begin
+  D := O.Find(AName);
+  if (D <> nil) and (D.JSONType = jtString) then
+    Result := D.AsString
+  else
+    Result := ADefault;
+end;
+
+function JBool(O: TJSONObject; const AName: string; ADefault: Boolean): Boolean;
+var
+  D: TJSONData;
+begin
+  D := O.Find(AName);
+  if D = nil then
+    Result := ADefault
+  else if D.JSONType = jtBoolean then
+    Result := D.AsBoolean
+  else if D.JSONType = jtNumber then
+    Result := D.AsInteger <> 0
+  else
+    Result := ADefault;
+end;
+
+{ ---------- TForm1 ---------- }
 
 function TForm1.GetConfigPath: string;
 var
@@ -69,236 +134,276 @@ begin
   if Application.HasOption('c', 'config') then
   begin
     ParamVal := Application.GetOptionValue('c', 'config');
-    
-    // Check absolute path or path relative to the app folder
-    if FileExists(ParamVal) then 
+    // absolute path or path relative to the exe folder
+    if FileExists(ParamVal) then
       Result := ParamVal
-    else if FileExists(BaseDir + ParamVal) then 
+    else if FileExists(BaseDir + ParamVal) then
       Result := BaseDir + ParamVal;
   end;
 
-  // Fallback to local default file
-  if (Result = '') then
+  // fallback: first *default*.json next to the exe
+  if Result = '' then
   begin
-    if FindFirst(BaseDir + '*default*.ini', faAnyFile, SR) = 0 then
+    if FindFirst(BaseDir + '*default*.json', faAnyFile, SR) = 0 then
     begin
       Result := BaseDir + SR.Name;
-      SysUtils.FindClose(SR); 
+      SysUtils.FindClose(SR);
     end;
   end;
 end;
 
-procedure TForm1.CreateDynamicField(const AName, AValue: string; IsHeader: Boolean = False);
-var
-  Lab: TLabel;
-  Ed: TEdit;
-  Cb: TCheckBox;
-  CleanName: string;
+function TForm1.NewRow(AKind: TRowKind): Integer;
 begin
-  if IsHeader then
-  begin
-    Lab := TLabel.Create(Self);
-    Lab.Parent := ScrollBox1;
-    Lab.Caption := '--- ' + AName + ' ---';
-    Lab.Font.Style := [fsBold];
-    Lab.Top := LastTopPosition + 10;
-    Lab.Left := 10;
-    LastTopPosition := Lab.Top + 30;
-    Exit;
-  end;
-
-  CleanName := SafeName(AName);
-
-  if SameText(AValue, 'True') or SameText(AValue, 'False') or (AValue = '1') or (AValue = '0') then
-  begin
-    Cb := TCheckBox.Create(Self);
-    Cb.Parent := ScrollBox1;
-    Cb.Name := 'dyn_cb_' + CleanName;
-    Cb.Caption := AName;
-    Cb.Checked := StrToBoolDef(AValue, False);
-    Cb.Top := LastTopPosition;
-    Cb.Left := 10;
-  end
-  else
-  begin
-    Lab := TLabel.Create(Self);
-    Lab.Parent := ScrollBox1;
-    Lab.Caption := AName;
-    Lab.Top := LastTopPosition;
-    Lab.Left := 10;
-
-    Ed := TEdit.Create(Self);
-    Ed.Parent := ScrollBox1;
-    Ed.Name := 'dyn_ed_' + CleanName;
-    Ed.Text := AValue;
-    Ed.Top := Lab.Top - 4;
-    Ed.Left := 150;
-    Ed.Width := 200;
-    Ed.Anchors := [akTop, akLeft, akRight];
-  end;
-  LastTopPosition := LastTopPosition + 35;
+  Result := Length(FRows);
+  SetLength(FRows, Result + 1);   // new elements are zero-initialised
+  FRows[Result].Kind := AKind;
+  FRows[Result].Group := FGroup;
+  FRows[Result].GroupText := FGroupText;
 end;
 
-procedure TForm1.SyncUIWithIni(const FileName: string);
-var
-  Ini: TIniFile;
-  Secs, Keys: TStringList;
-  i, j: Integer;
-  FoundUser: Boolean;
-begin
-  for i := ScrollBox1.ControlCount - 1 downto 0 do ScrollBox1.Controls[i].Free;
-  LastTopPosition := 10;
-  FoundUser := False;
-
-  if FileExists(FileName) then
-  begin
-    StatusBar1.SimpleText := ' Config: ' + FileName;
-    Ini := TIniFile.Create(FileName);
-    Secs := TStringList.Create;
-    Keys := TStringList.Create;
-    try
-      Ini.ReadSections(Secs);
-      for i := 0 to Secs.Count - 1 do
-      begin
-        CreateDynamicField(Secs[i], '', True);
-        Keys.Clear;
-        Ini.ReadSection(Secs[i], Keys);
-        for j := 0 to Keys.Count - 1 do
-        begin
-          if SameText(Keys[j], 'UserName') then FoundUser := True;
-          CreateDynamicField(Keys[j], Ini.ReadString(Secs[i], Keys[j], ''));
-        end;
-      end;
-    finally
-      Secs.Free; Keys.Free; Ini.Free;
-    end;
-  end
-  else
-    StatusBar1.SimpleText := ' No config found. Using defaults.';
-
-  if not FoundUser then
-  begin
-    CreateDynamicField('Identity', '', True);
-    CreateDynamicField('UserName', 'User');
-  end;
-end;
-
-procedure TForm1.CloseFormTimer(Sender: TObject);
-begin
-  // 'Sender' is the Timer. Its 'Owner' is the Form created in SelfClosingMsg.
-  if (Sender is TTimer) and (TTimer(Sender).Owner is TForm) then
-    TForm(TTimer(Sender).Owner).Close;
-end;
-
-procedure TForm1.SelfClosingMsg(const ATitle, AMsg: string; ADuration: Integer);
-var
-  MsgForm: TForm;
-  MsgLabel: TLabel;
-  Timer: TTimer;
-begin
-  MsgForm := TForm.Create(nil);
-  with MsgForm do
-  begin
-    BorderStyle := bsDialog;
-    Caption := ATitle;
-    Position := poScreenCenter;
-    Width := 300;
-    Height := 100;
-    FormStyle := fsStayOnTop;
-  end;
-
-  MsgLabel := TLabel.Create(MsgForm);
-  with MsgLabel do
-  begin
-    Parent := MsgForm;
-    Align := alClient;
-    Alignment := taCenter;
-    Layout := tlCenter;
-    Caption := AMsg;
-  end;
-
-  Timer := TTimer.Create(MsgForm);
-  Timer.Interval := ADuration;
-  // Now this will compile because it points to a method of TForm1
-  Timer.OnTimer := @CloseFormTimer;
-
-  MsgForm.Show;
-end;
-
-function TForm1.IsVolumeDirty(const ADrive: string): Boolean;
-var
-  hDevice: THandle;
-  VolumeFlags: DWORD;
-  BytesReturned: DWORD;
-  DrivePath: string;
-begin
-  Result := False;
-  // Format drive for CreateFile (e.g., \\.\D:)
-  DrivePath := '\\.\' + Copy(ADrive, 1, 2);
-  
-  hDevice := CreateFile(PChar(DrivePath),
-    GENERIC_READ,
-    FILE_SHARE_READ or FILE_SHARE_WRITE,
-    nil,
-    OPEN_EXISTING,
-    FILE_ATTRIBUTE_NORMAL,
-    0);
-
-  if hDevice <> INVALID_HANDLE_VALUE then
-  begin
-    try
-      // IOCTL_DISK_IS_WRITABLE or checking volume flags
-      // For a simpler method in WinPE, we check the Volume Flags
-      if DeviceIoControl(hDevice, 
-         $00090028, // FSCTL_IS_VOLUME_DIRTY
-         nil, 0, 
-         @VolumeFlags, SizeOf(VolumeFlags), 
-         BytesReturned, nil) then
-      begin
-        // If the first bit is 1, the volume is dirty
-        Result := (VolumeFlags and 1) <> 0;
-      end;
-    finally
-      CloseHandle(hDevice);
-    end;
-  end;
-end;
-
-procedure TForm1.FormCreate(Sender: TObject);
-begin
-  Self.Position := poScreenCenter;
-  SyncUIWithIni(GetConfigPath);
-end;
-
-procedure TForm1.EditSearchKeyUp(Sender: TObject; var Key: Word; Shift: TShiftState);
+procedure TForm1.AddHeader(const ATitle: string);
 var
   i: Integer;
-  C: TControl;
-  Txt: string;
-  CurTop: Integer;
 begin
-  // Show the 'X' button only if the search box isn't empty
-  BtnClearSearch.Visible := (EditSearch.Text <> '');
-  Txt := LowerCase(Trim(EditSearch.Text));
-  CurTop := 10;
+  Inc(FGroup);
+  FGroupText := LowerCase(ATitle);
+  i := NewRow(rkHeader);
+  FRows[i].Group := FGroup;
+  FRows[i].GroupText := FGroupText;
+  FRows[i].SearchText := FGroupText;
+  FRows[i].Lab := TLabel.Create(Self);
+  FRows[i].Lab.Parent := ScrollBox1;
+  FRows[i].Lab.Caption := '--- ' + ATitle + ' ---';
+  FRows[i].Lab.Font.Style := [fsBold];
+  FRows[i].Lab.Left := 10;
+end;
+
+procedure TForm1.AddText(const AKey, ACaption, AValue, AHint: string);
+var
+  i: Integer;
+begin
+  i := NewRow(rkText);
+  FRows[i].Key := AKey;
+  FRows[i].SearchText := LowerCase(ACaption + ' ' + AKey);
+
+  FRows[i].Lab := TLabel.Create(Self);
+  FRows[i].Lab.Parent := ScrollBox1;
+  FRows[i].Lab.Caption := ACaption;
+  FRows[i].Lab.Left := 10;
+
+  FRows[i].Ed := TEdit.Create(Self);
+  FRows[i].Ed.Parent := ScrollBox1;
+  FRows[i].Ed.Text := AValue;
+  FRows[i].Ed.Left := 150;
+  FRows[i].Ed.Width := 200;
+  FRows[i].Ed.Anchors := [akTop, akLeft, akRight];
+  if AHint <> '' then
+  begin
+    FRows[i].Ed.Hint := AHint;
+    FRows[i].Ed.ShowHint := True;
+  end;
+end;
+
+procedure TForm1.AddBool(AKind: TRowKind; const AKey, ACaption, AHint: string;
+  AChecked: Boolean);
+var
+  i: Integer;
+begin
+  i := NewRow(AKind);
+  FRows[i].Key := AKey;
+  FRows[i].SearchText := LowerCase(ACaption + ' ' + AKey);
+
+  FRows[i].Cb := TCheckBox.Create(Self);
+  FRows[i].Cb.Parent := ScrollBox1;
+  FRows[i].Cb.Caption := ACaption;
+  FRows[i].Cb.Checked := AChecked;
+  FRows[i].Cb.Left := 10;
+  if AHint <> '' then
+  begin
+    FRows[i].Cb.Hint := AHint;
+    FRows[i].Cb.ShowHint := True;
+  end;
+end;
+
+function TForm1.HasTextKey(const AKey: string): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  for i := 0 to High(FRows) do
+    if (FRows[i].Kind = rkText) and SameText(FRows[i].Key, AKey) then
+      Exit(True);
+end;
+
+procedure TForm1.LoadCatalog(const FileName: string);
+var
+  Root: TJSONData;
+  Items: TJSONData;
+  It: TJSONObject;
+  i: Integer;
+  Id: string;
+  HeaderAdded: Boolean;
+begin
+  Root := GetJSON(ReadAllText(FileName));
+  try
+    if not (Root is TJSONObject) then
+      raise Exception.Create('Catalog root must be a JSON object');
+    Items := TJSONObject(Root).Find('items');
+    if not (Items is TJSONArray) then
+      raise Exception.Create('Catalog has no "items" array');
+
+    HeaderAdded := False;
+    for i := 0 to TJSONArray(Items).Count - 1 do
+    begin
+      if not (TJSONArray(Items).Items[i] is TJSONObject) then
+        Continue;
+      It := TJSONObject(TJSONArray(Items).Items[i]);
+      // already removed by unattend.xml: nothing to offer in WinPE
+      if JBool(It, 'in_unattend', False) then
+        Continue;
+      Id := JStr(It, 'id', '');
+      if Id = '' then
+        Continue;
+      if not HeaderAdded then
+      begin
+        AddHeader('Remove components');
+        HeaderAdded := True;
+      end;
+      AddBool(rkRemove, Id, JStr(It, 'label', Id), JStr(It, 'hint', ''),
+        JBool(It, 'default', False));
+    end;
+  finally
+    Root.Free;
+  end;
+end;
+
+procedure TForm1.LoadTemplate(const FileName: string);
+var
+  Root: TJSONData;
+  Obj, GroupObj, Item: TJSONObject;
+  Groups, Items: TJSONData;
+  g, k: Integer;
+  Typ, Key, Cap, CatName, CatPath, BaseDir: string;
+begin
+  Root := GetJSON(ReadAllText(FileName));
+  try
+    if not (Root is TJSONObject) then
+      raise Exception.Create('Template root must be a JSON object');
+    Obj := TJSONObject(Root);
+
+    Groups := Obj.Find('groups');
+    if Groups is TJSONArray then
+      for g := 0 to TJSONArray(Groups).Count - 1 do
+      begin
+        if not (TJSONArray(Groups).Items[g] is TJSONObject) then
+          Continue;
+        GroupObj := TJSONObject(TJSONArray(Groups).Items[g]);
+        AddHeader(JStr(GroupObj, 'title', 'Group ' + IntToStr(g + 1)));
+
+        Items := GroupObj.Find('items');
+        if not (Items is TJSONArray) then
+          Continue;
+        for k := 0 to TJSONArray(Items).Count - 1 do
+        begin
+          if not (TJSONArray(Items).Items[k] is TJSONObject) then
+            Continue;
+          Item := TJSONObject(TJSONArray(Items).Items[k]);
+          Key := JStr(Item, 'key', '');
+          if Key = '' then
+            Continue;
+          Cap := JStr(Item, 'label', Key);
+          Typ := LowerCase(JStr(Item, 'type', 'bool'));
+          if Typ = 'text' then
+            AddText(Key, Cap, JStr(Item, 'default', ''), JStr(Item, 'hint', ''))
+          else
+            AddBool(rkBool, Key, Cap, JStr(Item, 'hint', ''),
+              JBool(Item, 'default', False));
+        end;
+      end;
+
+    // optional: removables catalog (absolute path or next to the template)
+    CatName := JStr(Obj, 'catalog', '');
+    if CatName <> '' then
+    begin
+      BaseDir := IncludeTrailingPathDelimiter(ExtractFilePath(FileName));
+      if FileExists(CatName) then
+        CatPath := CatName
+      else
+        CatPath := BaseDir + CatName;
+      try
+        LoadCatalog(CatPath);
+      except
+        on E: Exception do
+          MessageDlg('Catalog error',
+            CatPath + sLineBreak + E.Message, mtError, [mbOK], 0);
+      end;
+    end;
+  finally
+    Root.Free;
+  end;
+end;
+
+procedure TForm1.Relayout;
+var
+  i, j, y: Integer;
+  Filter: string;
+  Vis: array of Boolean;
+begin
+  Filter := LowerCase(Trim(EditSearch.Text));
+  SetLength(Vis, Length(FRows));
+
+  // pass 1: ordinary rows (a match on the group title shows the whole group)
+  for i := 0 to High(FRows) do
+    if FRows[i].Kind = rkHeader then
+      Vis[i] := False
+    else
+      Vis[i] := (Filter = '') or (Pos(Filter, FRows[i].SearchText) > 0) or
+                (Pos(Filter, FRows[i].GroupText) > 0);
+
+  // pass 2: a header is visible if any row of its group is visible
+  for i := 0 to High(FRows) do
+    if FRows[i].Kind = rkHeader then
+    begin
+      Vis[i] := Filter = '';
+      for j := 0 to High(FRows) do
+        if (FRows[j].Group = FRows[i].Group) and (FRows[j].Kind <> rkHeader) and
+           Vis[j] then
+        begin
+          Vis[i] := True;
+          Break;
+        end;
+    end;
+
+  // pass 3: place
   ScrollBox1.DisableAlign;
   try
-    for i := 0 to ScrollBox1.ControlCount - 1 do
+    ScrollBox1.VertScrollBar.Position := 0;
+    y := 10;
+    for i := 0 to High(FRows) do
     begin
-      C := ScrollBox1.Controls[i];
-      C.Visible := (Txt = '') or (Pos(Txt, LowerCase(C.Name)) > 0) or
-                   ((C is TLabel) and (Pos(Txt, LowerCase(TLabel(C).Caption)) > 0)) or
-                   ((C is TCheckBox) and (Pos(Txt, LowerCase(TCheckBox(C).Caption)) > 0));
+      if FRows[i].Lab <> nil then FRows[i].Lab.Visible := Vis[i];
+      if FRows[i].Ed <> nil then FRows[i].Ed.Visible := Vis[i];
+      if FRows[i].Cb <> nil then FRows[i].Cb.Visible := Vis[i];
+      if not Vis[i] then
+        Continue;
 
-      if C.Visible then
-      begin
-        if (C is TLabel) or (C is TCheckBox) then
+      case FRows[i].Kind of
+        rkHeader:
+          begin
+            FRows[i].Lab.Top := y + 6;
+            Inc(y, 30);
+          end;
+        rkText:
+          begin
+            FRows[i].Lab.Top := y + 4;
+            FRows[i].Ed.Top := y;
+            Inc(y, 32);
+          end;
+      else
         begin
-          C.Top := CurTop;
-          CurTop := CurTop + 35;
-        end
-        else if C is TEdit then
-          C.Top := CurTop - 35 - 4;
+          FRows[i].Cb.Top := y;
+          Inc(y, 28);
+        end;
       end;
     end;
   finally
@@ -306,69 +411,120 @@ begin
   end;
 end;
 
+procedure TForm1.FormCreate(Sender: TObject);
+var
+  Path: string;
+begin
+  ExitCode := 1;                      // 1 = closed without saving
+  Position := poScreenCenter;
+  OnCloseQuery := @FormCloseQuery;    // not wired in the .lfm
+  FGroup := -1;
+  FGroupText := '';
+  FSaved := False;
+
+  Path := GetConfigPath;
+  if Path = '' then
+    StatusBar1.SimpleText := ' No template found. Using defaults.'
+  else
+  begin
+    StatusBar1.SimpleText := ' Template: ' + Path;
+    try
+      LoadTemplate(Path);
+    except
+      on E: Exception do
+      begin
+        StatusBar1.SimpleText := ' Template error: ' + E.Message;
+        MessageDlg('Template error', Path + sLineBreak + E.Message,
+          mtError, [mbOK], 0);
+      end;
+    end;
+  end;
+
+  if not HasTextKey('UserName') then
+  begin
+    AddHeader('Identity');
+    AddText('UserName', 'UserName', 'User', '');
+  end;
+
+  Relayout;
+end;
+
+procedure TForm1.EditSearchKeyUp(Sender: TObject; var Key: Word;
+  Shift: TShiftState);
+begin
+  BtnClearSearch.Visible := EditSearch.Text <> '';
+  Relayout;
+end;
+
+procedure TForm1.BtnClearSearchClick(Sender: TObject);
+begin
+  EditSearch.Text := '';
+  BtnClearSearch.Visible := False;
+  Relayout;
+  EditSearch.SetFocus;
+end;
+
 procedure TForm1.BtnSaveClick(Sender: TObject);
 var
-  SL: TStringList;
+  Root, Meta, Sett: TJSONObject;
+  Rem: TJSONArray;
   i: Integer;
-  C: TControl;
-  BaseDir, OutputPath: string;
+  OutputPath, TmpPath: string;
 begin
-  // Since we aren't moving to X:, we always use the EXE folder
-  BaseDir := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)));
-  OutputPath := BaseDir + 'user_choices.ini';
+  // output always goes next to the exe (the Ventoy flash drive)
+  OutputPath := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) +
+    OUTPUT_NAME;
+  TmpPath := OutputPath + '.tmp';
 
-  SL := TStringList.Create;
+  Root := TJSONObject.Create;
   try
-    // Section 1: Metadata for verification
-    SL.Add('[Metadata]');
-    SL.Add('LastSaved=' + FormatDateTime('yyyy-mm-dd hh:nn:ss', Now));
-    SL.Add('');
+    Meta := TJSONObject.Create;
+    Meta.Add('lastSaved', FormatDateTime('yyyy-mm-dd hh:nn:ss', Now));
+    Root.Add('metadata', Meta);
 
-    // Section 2: User choices
-    SL.Add('[Setup]');
-    for i := 0 to ScrollBox1.ControlCount - 1 do
-    begin
-      C := ScrollBox1.Controls[i];
-      if (C is TEdit) and (Pos('dyn_ed_', C.Name) = 1) then
-        SL.Add(UnsafeName(C.Name) + '=' + TEdit(C).Text)
-      else if (C is TCheckBox) and (Pos('dyn_cb_', C.Name) = 1) then
-        SL.Add(UnsafeName(C.Name) + '=' + BoolToStr(TCheckBox(C).Checked, '1', '0'));
-    end;
+    Sett := TJSONObject.Create;
+    Root.Add('settings', Sett);
+    Rem := TJSONArray.Create;
+    Root.Add('remove', Rem);
+
+    for i := 0 to High(FRows) do
+      case FRows[i].Kind of
+        rkText:   Sett.Add(FRows[i].Key, FRows[i].Ed.Text);
+        rkBool:   Sett.Add(FRows[i].Key, FRows[i].Cb.Checked);
+        rkRemove: if FRows[i].Cb.Checked then Rem.Add(FRows[i].Key);
+      end;
 
     try
-      SL.SaveToFile(OutputPath);
-      SelfClosingMsg('Success', 'Settings Saved!' + sLineBreak + OutputPath, 3000);
+      // write to a temp file first, so a half-written file never appears
+      WriteAllText(TmpPath, Root.FormatJSON);
+      if FileExists(OutputPath) and not DeleteFile(OutputPath) then
+        raise Exception.Create('Cannot replace ' + OutputPath);
+      if not RenameFile(TmpPath, OutputPath) then
+        raise Exception.Create('Cannot rename ' + TmpPath);
+
+      FSaved := True;
+      ExitCode := 0;                  // 0 = saved
+      StatusBar1.SimpleText := ' Saved: ' + OutputPath;
       Application.ProcessMessages;
-      Sleep(3000);
+      Sleep(1000);
       Application.Terminate;
     except
       on E: Exception do
-        MessageDlg('Critical Save Error', 
+        MessageDlg('Critical Save Error',
           'Error writing to USB: ' + E.Message, mtError, [mbOK], 0);
     end;
   finally
-    SL.Free;
+    Root.Free;
   end;
 end;
 
 procedure TForm1.FormCloseQuery(Sender: TObject; var CanClose: boolean);
 begin
-  CanClose := QuestionDlg('Exit', 'Close without saving?', mtConfirmation, [mrYes, mrNo], 0) = mrYes;
-end;
-
-procedure TForm1.BtnClearSearchClick(Sender: TObject);
-var
-  DummyKey: Word;
-  DummyShift: TShiftState;
-begin
-  EditSearch.Text := '';
-
-  // Manually trigger the KeyUp logic to refresh the layout
-  DummyKey := 0;
-  DummyShift := [];
-  EditSearchKeyUp(EditSearch, DummyKey, DummyShift);
-
-  EditSearch.SetFocus;
+  if FSaved then
+    CanClose := True
+  else
+    CanClose := QuestionDlg('Exit', 'Close without saving?', mtConfirmation,
+      [mrYes, mrNo], 0) = mrYes;
 end;
 
 end.
