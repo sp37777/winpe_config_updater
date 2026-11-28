@@ -9,7 +9,7 @@ uses
   ComCtrls, Buttons, fpjson, jsonparser;
 
 type
-  TRowKind = (rkHeader, rkText, rkBool, rkRemove);
+  TRowKind = (rkHeader, rkText, rkBool, rkRemove, rkOutDir, rkOutName);
 
   TRow = record
     Kind: TRowKind;
@@ -20,6 +20,8 @@ type
     Lab: TLabel;         // header and text rows
     Ed: TEdit;           // text rows
     Cb: TCheckBox;       // bool and remove rows
+    Extra1: TControl;    // output rows: browse button / ".json" label
+    Extra2: TControl;    // output name row: "Default" button
   end;
 
   { TForm1 }
@@ -39,6 +41,16 @@ type
     FGroup: Integer;
     FGroupText: string;
     FSaved: Boolean;
+    FOutDirEd: TEdit;
+    FOutNameEd: TEdit;
+    FDefaultDir: string;
+    FDefaultName: string;
+    procedure InitOutputDefaults;
+    procedure AddOutputRows;
+    procedure OutBrowseClick(Sender: TObject);
+    procedure OutResetClick(Sender: TObject);
+    procedure OutNameExit(Sender: TObject);
+    function ResolveOutputPath(out APath: string): Boolean;
     function GetConfigPath: string;
     function NewRow(AKind: TRowKind): Integer;
     procedure AddHeader(const ATitle: string);
@@ -59,7 +71,33 @@ implementation
 {$R *.lfm}
 
 const
-  OUTPUT_NAME = 'user_choices.json';
+  DEFAULT_OUT_NAME = 'user_choices';   // the extension is always .json
+
+function IsAbsPath(const P: string): Boolean;
+begin
+  Result := (Length(P) >= 2) and ((P[2] = ':') or (P[1] = '\') or (P[1] = '/'));
+end;
+
+// Makes a safe base name: no path, no characters Windows forbids, and never an
+// extension of its own (a typed ".json" is removed, ".json" is added on save).
+function NormalizeBaseName(const S: string): string;
+const
+  BadChars: set of Char = ['\', '/', ':', '*', '?', '"', '<', '>', '|'];
+var
+  i: Integer;
+begin
+  Result := '';
+  for i := 1 to Length(S) do
+    if (not (S[i] in BadChars)) and (S[i] >= ' ') then
+      Result := Result + S[i];
+  Result := Trim(Result);
+  if (Length(Result) >= 5) and SameText(Copy(Result, Length(Result) - 4, 5), '.json') then
+    Delete(Result, Length(Result) - 4, 5);
+  while (Result <> '') and ((Result[Length(Result)] = '.') or (Result[Length(Result)] = ' ')) do
+    Delete(Result, Length(Result), 1);
+  if Result = '' then
+    Result := DEFAULT_OUT_NAME;
+end;
 
 { ---------- helpers ---------- }
 
@@ -384,6 +422,8 @@ begin
       if FRows[i].Lab <> nil then FRows[i].Lab.Visible := Vis[i];
       if FRows[i].Ed <> nil then FRows[i].Ed.Visible := Vis[i];
       if FRows[i].Cb <> nil then FRows[i].Cb.Visible := Vis[i];
+      if FRows[i].Extra1 <> nil then FRows[i].Extra1.Visible := Vis[i];
+      if FRows[i].Extra2 <> nil then FRows[i].Extra2.Visible := Vis[i];
       if not Vis[i] then
         Continue;
 
@@ -393,10 +433,19 @@ begin
             FRows[i].Lab.Top := y + 6;
             Inc(y, 30);
           end;
-        rkText:
+        rkText, rkOutDir, rkOutName:
           begin
             FRows[i].Lab.Top := y + 4;
             FRows[i].Ed.Top := y;
+            if FRows[i].Extra1 <> nil then
+            begin
+              if FRows[i].Extra1 is TLabel then
+                FRows[i].Extra1.Top := y + 4
+              else
+                FRows[i].Extra1.Top := y;
+            end;
+            if FRows[i].Extra2 <> nil then
+              FRows[i].Extra2.Top := y;
             Inc(y, 32);
           end;
       else
@@ -409,6 +458,154 @@ begin
   finally
     ScrollBox1.EnableAlign;
   end;
+end;
+
+// Defaults: the exe folder and "user_choices". "-o path\name.json" (or --output) changes them;
+// a path without a folder part is placed next to the exe.
+procedure TForm1.InitOutputDefaults;
+var
+  BaseDir, V: string;
+begin
+  BaseDir := ExtractFilePath(ParamStr(0));
+  FDefaultDir := BaseDir;
+  FDefaultName := DEFAULT_OUT_NAME;
+  if Application.HasOption('o', 'output') then
+  begin
+    V := Trim(StringReplace(Application.GetOptionValue('o', 'output'), '"', '',
+      [rfReplaceAll]));
+    if V <> '' then
+    begin
+      if not IsAbsPath(V) then
+        V := BaseDir + V;
+      if ExtractFilePath(V) <> '' then
+        FDefaultDir := ExtractFilePath(V);
+      FDefaultName := NormalizeBaseName(ExtractFileName(V));
+    end;
+  end;
+end;
+
+procedure TForm1.AddOutputRows;
+var
+  i: Integer;
+  B: TButton;
+  L: TLabel;
+begin
+  AddHeader('Output file (scripts must read the same path)');
+
+  // --- folder row ---
+  i := NewRow(rkOutDir);
+  FRows[i].SearchText := 'output folder path';
+  FRows[i].Lab := TLabel.Create(Self);
+  FRows[i].Lab.Parent := ScrollBox1;
+  FRows[i].Lab.Caption := 'Folder';
+  FRows[i].Lab.Left := 10;
+
+  FOutDirEd := TEdit.Create(Self);
+  FOutDirEd.Parent := ScrollBox1;
+  FOutDirEd.Left := 80;
+  FOutDirEd.Width := 220;
+  FOutDirEd.Text := FDefaultDir;
+  FOutDirEd.Hint := 'Folder of the result file. A relative path starts in the exe folder.';
+  FOutDirEd.ShowHint := True;
+  FRows[i].Ed := FOutDirEd;
+
+  B := TButton.Create(Self);
+  B.Parent := ScrollBox1;
+  B.Caption := '...';
+  B.Left := 305;
+  B.Width := 28;
+  B.OnClick := @OutBrowseClick;
+  FRows[i].Extra1 := B;
+
+  // --- file name row ---
+  i := NewRow(rkOutName);
+  FRows[i].SearchText := 'output file name';
+  FRows[i].Lab := TLabel.Create(Self);
+  FRows[i].Lab.Parent := ScrollBox1;
+  FRows[i].Lab.Caption := 'File name';
+  FRows[i].Lab.Left := 10;
+
+  FOutNameEd := TEdit.Create(Self);
+  FOutNameEd.Parent := ScrollBox1;
+  FOutNameEd.Left := 80;
+  FOutNameEd.Width := 160;
+  FOutNameEd.Text := FDefaultName;
+  FOutNameEd.Hint := 'Name only. The extension is always .json.';
+  FOutNameEd.ShowHint := True;
+  FOutNameEd.OnExit := @OutNameExit;
+  FRows[i].Ed := FOutNameEd;
+
+  L := TLabel.Create(Self);
+  L.Parent := ScrollBox1;
+  L.Caption := '.json';
+  L.Left := 245;
+  FRows[i].Extra1 := L;
+
+  B := TButton.Create(Self);
+  B.Parent := ScrollBox1;
+  B.Caption := 'Default';
+  B.Left := 285;
+  B.Width := 55;
+  B.OnClick := @OutResetClick;
+  FRows[i].Extra2 := B;
+end;
+
+procedure TForm1.OutBrowseClick(Sender: TObject);
+var
+  Dlg: TSelectDirectoryDialog;
+begin
+  // The folder dialog may be unavailable in a bare WinPE: typing the path always works.
+  Dlg := TSelectDirectoryDialog.Create(Self);
+  try
+    Dlg.Title := 'Folder for the result file';
+    if DirectoryExists(FOutDirEd.Text) then
+      Dlg.InitialDir := FOutDirEd.Text;
+    if Dlg.Execute then
+      FOutDirEd.Text := IncludeTrailingPathDelimiter(Dlg.FileName);
+  finally
+    Dlg.Free;
+  end;
+end;
+
+procedure TForm1.OutResetClick(Sender: TObject);
+begin
+  FOutDirEd.Text := FDefaultDir;
+  FOutNameEd.Text := FDefaultName;
+end;
+
+procedure TForm1.OutNameExit(Sender: TObject);
+begin
+  FOutNameEd.Text := NormalizeBaseName(FOutNameEd.Text);
+end;
+
+function TForm1.ResolveOutputPath(out APath: string): Boolean;
+var
+  Dir, BaseName: string;
+begin
+  Result := False;
+  APath := '';
+
+  Dir := Trim(StringReplace(FOutDirEd.Text, '"', '', [rfReplaceAll]));
+  if Dir = '' then
+    Dir := FDefaultDir
+  else if not IsAbsPath(Dir) then
+    Dir := ExtractFilePath(ParamStr(0)) + Dir;
+  Dir := IncludeTrailingPathDelimiter(Dir);
+
+  BaseName := NormalizeBaseName(FOutNameEd.Text);
+  FOutNameEd.Text := BaseName;          // show what will really be written
+
+  if not DirectoryExists(Dir) then
+    if not ForceDirectories(Dir) then
+    begin
+      MessageDlg('Output folder', 'Cannot create the folder:' + sLineBreak + Dir,
+        mtError, [mbOK], 0);
+      Exit;
+    end;
+
+  FOutDirEd.Text := Dir;
+  APath := Dir + BaseName + '.json';
+  Result := True;
 end;
 
 procedure TForm1.FormCreate(Sender: TObject);
@@ -446,6 +643,9 @@ begin
     AddText('UserName', 'UserName', 'User', '');
   end;
 
+  InitOutputDefaults;
+  AddOutputRows;
+
   Relayout;
 end;
 
@@ -471,9 +671,9 @@ var
   i: Integer;
   OutputPath, TmpPath: string;
 begin
-  // output always goes next to the exe (the Ventoy flash drive)
-  OutputPath := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) +
-    OUTPUT_NAME;
+  // folder and name come from the "Output file" rows; the extension is always .json
+  if not ResolveOutputPath(OutputPath) then
+    Exit;
   TmpPath := OutputPath + '.tmp';
 
   Root := TJSONObject.Create;
