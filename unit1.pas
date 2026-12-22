@@ -36,6 +36,8 @@ type
     procedure EditSearchKeyUp(Sender: TObject; var Key: Word; Shift: TShiftState);
     procedure FormCloseQuery(Sender: TObject; var CanClose: boolean);
     procedure BtnClearSearchClick(Sender: TObject);
+    procedure SelectVisibleClick(Sender: TObject);
+    procedure ClearVisibleClick(Sender: TObject);
   private
     FRows: array of TRow;
     FGroup: Integer;
@@ -214,6 +216,74 @@ begin
   FRows[i].Lab.Caption := '--- ' + ATitle + ' ---';
   FRows[i].Lab.Font.Style := [fsBold];
   FRows[i].Lab.Left := 10;
+
+  // Bulk actions are available only for the two selectable groups.
+  if SameText(ATitle, 'Tweaks') or SameText(ATitle, 'Remove components') then
+  begin
+    FRows[i].Extra1 := TButton.Create(Self);
+    with TButton(FRows[i].Extra1) do
+    begin
+      Parent := ScrollBox1;
+      Caption := 'Select all visible';
+      Width := 118;
+      Height := 24;
+      Tag := FGroup;
+      OnClick := @SelectVisibleClick;
+    end;
+
+    FRows[i].Extra2 := TButton.Create(Self);
+    with TButton(FRows[i].Extra2) do
+    begin
+      Parent := ScrollBox1;
+      Caption := 'Clear visible';
+      Width := 94;
+      Height := 24;
+      Tag := FGroup;
+      OnClick := @ClearVisibleClick;
+    end;
+  end;
+end;
+
+procedure TForm1.SelectVisibleClick(Sender: TObject);
+var
+  i: Integer;
+  TargetGroup: Integer;
+  Filter: string;
+begin
+  if not (Sender is TButton) then
+    Exit;
+
+  TargetGroup := TButton(Sender).Tag;
+  Filter := LowerCase(Trim(EditSearch.Text));
+
+  for i := 0 to High(FRows) do
+    if (FRows[i].Group = TargetGroup) and
+       (FRows[i].Cb <> nil) and
+       (FRows[i].Kind in [rkBool, rkRemove]) and
+       ((Filter = '') or (Pos(Filter, FRows[i].SearchText) > 0) or
+        (Pos(Filter, FRows[i].GroupText) > 0)) then
+      FRows[i].Cb.Checked := True;
+end;
+
+procedure TForm1.ClearVisibleClick(Sender: TObject);
+var
+  i: Integer;
+  TargetGroup: Integer;
+  Filter: string;
+begin
+  if not (Sender is TButton) then
+    Exit;
+
+  TargetGroup := TButton(Sender).Tag;
+  Filter := LowerCase(Trim(EditSearch.Text));
+
+  for i := 0 to High(FRows) do
+    if (FRows[i].Group = TargetGroup) and
+       (FRows[i].Cb <> nil) and
+       (FRows[i].Kind in [rkBool, rkRemove]) and
+       ((Filter = '') or (Pos(Filter, FRows[i].SearchText) > 0) or
+        (Pos(Filter, FRows[i].GroupText) > 0)) then
+      FRows[i].Cb.Checked := False;
 end;
 
 procedure TForm1.AddText(const AKey, ACaption, AValue, AHint: string);
@@ -431,6 +501,13 @@ begin
         rkHeader:
           begin
             FRows[i].Lab.Top := y + 6;
+            if FRows[i].Extra1 <> nil then
+            begin
+              FRows[i].Extra1.Top := y;
+              FRows[i].Extra2.Top := y;
+              FRows[i].Extra2.Left := ScrollBox1.ClientWidth - 104;
+              FRows[i].Extra1.Left := ScrollBox1.ClientWidth - 222;
+            end;
             Inc(y, 30);
           end;
         rkText, rkOutDir, rkOutName:
