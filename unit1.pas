@@ -614,6 +614,7 @@ var
 begin
   ExitCode := 1;                      // 1 = closed without saving
   Position := poScreenCenter;
+  ScrollBox1.VertScrollBar.Tracking := True;   // scroll while the thumb is dragged (default: only on release)
   OnCloseQuery := @FormCloseQuery;    // not wired in the .lfm
   FGroup := -1;
   FGroupText := '';
